@@ -676,9 +676,28 @@ class BlueZManager:
 # L2CAP HID sockets (server side = controller/device)
 # -----------------------------
 
+# Linux: SOL_BLUETOOTH / BT_POWER. Bluetooth sockets force the ACL into active
+# mode by default, which cancels sniff mode on every send. The Switch puts the
+# link into sniff mode (Sniff Attempt 1) once the controller is registered as a
+# real player, and treats the resulting "Mode Change Event" error as fatal: it
+# tears the HID channels down about a second later. That is exactly what made
+# the link die the moment you left "Change Grip/Order". Clearing BT_POWER stops
+# the kernel from forcing active mode and the link survives.
+SOL_BLUETOOTH = 274
+BT_POWER = 9
+
+
+def allow_sniff(s: socket.socket) -> None:
+    try:
+        s.setsockopt(SOL_BLUETOOTH, BT_POWER, 0)
+    except OSError as e:
+        warn(f"setsockopt(BT_POWER, 0) failed: {e}")
+
+
 def make_l2cap_listen(addr: str, psm: int) -> socket.socket:
     s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    allow_sniff(s)
     # Keep kernel default BT_SECURITY_LOW (level=1, key_size=0)
     try:
         s.bind((addr, psm))
@@ -697,6 +716,8 @@ def accept_l2cap(server: socket.socket) -> Optional[tuple[socket.socket, tuple]]
     try:
         conn, addr = server.accept()
         conn.setblocking(False)
+        # Must be set on the accepted socket: this is the one that sends.
+        allow_sniff(conn)
         return conn, addr
     except BlockingIOError:
         return None
@@ -804,6 +825,11 @@ class SwitchProEmulator:
         self._last_simple_send = 0.0
         self._last_full_tx = 0.0
         self._subcmd_quiet_until = 0.0
+        # The Switch stays silent after the L2CAP channels open until it gets
+        # at least one input report; then it starts the HID subcommand
+        # handshake. joycontrol sends an empty report once per second.
+        self._got_output = False
+        self._probe_next = 0.0
 
     def close_connections(self, reason: str = "") -> None:
         was_connected = self.ctrl is not None or self.it is not None
@@ -819,6 +845,8 @@ class SwitchProEmulator:
         self.it_addr = None
         self.input_report_mode = INPUT_SIMPLE
         self._last_simple_send = 0.0
+        self._got_output = False
+        self._probe_next = 0.0
         if was_connected:
             msg = f"Switch disconnected ({reason}) - waiting for reconnect..." if reason else "Switch disconnected (waiting for reconnect)..."
             log(msg)
@@ -1068,6 +1096,11 @@ class SwitchProEmulator:
     def handle_hid_output(self, report: bytes) -> None:
         if not report:
             return
+        if not self._got_output:
+            self._got_output = True
+            log("Switch started HID handshake.")
+            self._reconnect_attempts = 0
+            self._reconnect_pending = False
         if report[0] == 0xA2:
             report = report[1:]
         if not report:
@@ -1162,12 +1195,24 @@ class SwitchProEmulator:
         if not self.connected():
             return
         now = time.monotonic()
+        # Until the Switch answers, nudge it with an input report: the console
+        # does not initiate the HID handshake on its own.
+        #
+        # IMPORTANT: send a *valid* report. A real Pro Controller in simple HID
+        # mode (0x3F) pushes well-formed 0x3F packets; junk reports (report id
+        # 0x00) are what made the console hang up again about a second after
+        # reopening the channels. Keep the rate modest so the ACL does not back
+        # up while the link sits in sniff mode.
+        if not self._got_output:
+            if now >= self._probe_next:
+                self._probe_next = now + 0.1
+                self.send_report(self.make_simple_input_report())
+                self.packet_count += 1
+            return
         # Do not interleave 0x30 reports with a subcommand exchange.
         if now < self._subcmd_quiet_until:
             return
         if self.input_report_mode == INPUT_SIMPLE:
-            # Before the Switch enables 0x30 there is nothing to stream;
-            # subcommand replies are sent synchronously from handle_hid_output().
             return
         if now - self._last_full_tx < 0.014:
             return
@@ -1378,9 +1423,11 @@ def apply_mapping(ds4: DS4State, sw: ControllerState) -> None:
 # -----------------------------
 
 class Bridge:
-    def __init__(self, ds4_path: Optional[str] = None, manage_daemon: bool = True, reconnect_mac: Optional[str] = None):
+    def __init__(self, ds4_path: Optional[str] = None, manage_daemon: bool = True, reconnect_mac: Optional[str] = None,
+                 reconnect_only: bool = False):
         self.ds4 = DS4Reader(ds4_path)
         self.bluez = BlueZManager(manage_daemon=manage_daemon)
+        self.reconnect_only = reconnect_only
         self.emu: Optional[SwitchProEmulator] = None
         self.adapter_mac = ''
         self.ctrl_server: Optional[socket.socket] = None
@@ -1394,6 +1441,7 @@ class Bridge:
         self._reconnect_lock = threading.Lock()
         self._reconnect_thread: Optional[threading.Thread] = None
         self._pending_pair: Optional[tuple[socket.socket, socket.socket, str]] = None
+        self._last_incoming = 0.0
 
     def stop(self, *_) -> None:
         self.running = False
@@ -1437,12 +1485,14 @@ class Bridge:
                 ctrl_s.bind((self.adapter_mac, 0))
                 ctrl_s.connect((switch_mac, PSM_HID_CONTROL))
                 ctrl_s.setblocking(False)
+                allow_sniff(ctrl_s)
 
                 it_s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
                 it_s.settimeout(3.0)
                 it_s.bind((self.adapter_mac, 0))
                 it_s.connect((switch_mac, PSM_HID_INTERRUPT))
                 it_s.setblocking(False)
+                allow_sniff(it_s)
 
                 with self._reconnect_lock:
                     if self.emu and not self.emu.connected():
@@ -1481,7 +1531,6 @@ class Bridge:
         self.emu.it = it_s
         self.emu.it_addr = (switch_mac, PSM_HID_INTERRUPT)
         self._reconnect_pending = False
-        self._reconnect_attempts = 0
         self._was_switch_connected = True
         log(f"Reconnected to Switch {switch_mac} (PSM 17 & 19). Sending input reports...")
 
@@ -1508,9 +1557,10 @@ class Bridge:
                 conn, addr = res
                 self.emu.ctrl = conn
                 self.emu.ctrl_addr = addr
+                self._last_incoming = time.time()
                 if isinstance(addr, tuple) and addr:
                     self.last_switch_mac = addr[0]
-                    self.bluez.trust_device(addr[0])
+                    self._trust_async(addr[0])
                 log(f"Switch connected HID Control (PSM 17) from {addr}")
         if self.it_server and self.emu.it is None:
             res = accept_l2cap(self.it_server)
@@ -1518,6 +1568,7 @@ class Bridge:
                 conn, addr = res
                 self.emu.it = conn
                 self.emu.it_addr = addr
+                self._last_incoming = time.time()
                 if isinstance(addr, tuple) and addr:
                     self.last_switch_mac = addr[0]
                 self._reconnect_pending = False
@@ -1525,6 +1576,18 @@ class Bridge:
                 self._was_switch_connected = True
                 log(f"Switch connected HID Interrupt (PSM 19) from {addr}")
                 log("Switch link established (both channels). Sending input reports...")
+
+    def _trust_async(self, mac: str) -> None:
+        # BlueZ D-Bus calls can take hundreds of milliseconds; never do them
+        # inline with an accept, the console starts its HID handshake right
+        # after the channels are up and expects replies within milliseconds.
+        def worker():
+            try:
+                self.bluez.trust_device(mac)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def loop(self) -> None:
         self.emu = SwitchProEmulator(self.adapter_mac)
@@ -1565,16 +1628,23 @@ class Bridge:
                 self._was_switch_connected = False
                 if self.last_switch_mac:
                     self._reconnect_pending = True
-                    self._reconnect_at = now_wall + 0.8
+                    # Give the console a moment: it often re-opens the HID
+                    # channels on its own right after leaving Change Grip/Order.
+                    self._reconnect_at = now_wall + 6.0
                     self._reconnect_attempts = 0
 
             if self._reconnect_pending and not self.emu.connected() and self.last_switch_mac:
-                if now_wall >= self._reconnect_at and self._reconnect_attempts < 5:
+                # If the console is paging us on its own, let it. Two devices
+                # paging each other at the same time causes paging collisions
+                # and half-open connections the console immediately drops.
+                console_knocking = (now_wall - self._last_incoming) < 10.0
+                if now_wall >= self._reconnect_at and self._reconnect_attempts < 4 and not console_knocking:
                     self._reconnect_attempts += 1
-                    self._reconnect_at = now_wall + 3.0
+                    self._reconnect_at = now_wall + 8.0
                     self._start_reconnect_worker(self.last_switch_mac)
-                elif self._reconnect_attempts >= 5:
+                elif self._reconnect_attempts >= 4:
                     self._reconnect_pending = False
+                    log("Gave up outgoing reconnect; still listening for the Switch.")
 
             if self.ds4.fd is not None and self.ds4.fd in readable:
                 for _ in range(64):
