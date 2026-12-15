@@ -1512,6 +1512,39 @@ class Bridge:
         self._reconnect_thread = threading.Thread(target=worker, daemon=True)
         self._reconnect_thread.start()
 
+    def _request_sniff(self, switch_mac: str) -> None:
+        # The Switch requests sniff mode after the controller is registered.
+        # On this Realtek adapter the Switch-proposed sniff params can be
+        # rejected (Mode Change status 0x20 -> Switch drops the link). Proactively
+        # enter sniff with conservative params so the link is already sniffing.
+        def worker():
+            try:
+                time.sleep(2.0)
+                if not self.emu or not self.emu.connected():
+                    return
+                # Find ACL handle for the switch.
+                r = os.popen("hcitool con 2>/dev/null").read()
+                handle = None
+                for line in r.splitlines():
+                    if switch_mac.upper() in line.upper() and "handle" in line.lower():
+                        m = re.search(r"handle\s+(\d+)", line, re.IGNORECASE)
+                        if m:
+                            handle = int(m.group(1))
+                            break
+                if handle is None:
+                    return
+                # HCI Sniff Mode: OGF=0x02 OCF=0x0003
+                # params: handle, max_interval, min_interval, attempt, timeout (LE)
+                # Use conservative values (slots): max=800, min=400, attempt=4, timeout=1
+                def le16(v): return v & 0xFF, (v >> 8) & 0xFF
+                h = le16(handle); mx=le16(800); mn=le16(400); at=le16(4); to=le16(1)
+                cmd = f"hcitool cmd 0x02 0x0003 0x{h[0]:02x} 0x{h[1]:02x} 0x{mx[0]:02x} 0x{mx[1]:02x} 0x{mn[0]:02x} 0x{mn[1]:02x} 0x{at[0]:02x} 0x{at[1]:02x} 0x{to[0]:02x} 0x{to[1]:02x}"
+                os.system(cmd + " >/dev/null 2>&1")
+                log(f"Requested sniff mode for handle {handle} ({switch_mac})")
+            except Exception as e:
+                warn(f"sniff request failed: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
     def _consume_pending_reconnect(self) -> None:
         with self._reconnect_lock:
             pair = self._pending_pair
@@ -1533,6 +1566,7 @@ class Bridge:
         self._reconnect_pending = False
         self._was_switch_connected = True
         log(f"Reconnected to Switch {switch_mac} (PSM 17 & 19). Sending input reports...")
+        self._request_sniff(switch_mac)
 
     def cleanup(self) -> None:
         log("Cleaning up...")

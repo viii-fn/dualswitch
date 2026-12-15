@@ -1,8 +1,21 @@
 # DualSwitch (prototype)
 
-Linux terminal prototype that bridges a **DualShock 4 (USB)** to a **Nintendo Switch Pro Controller (Bluetooth)** so it can be used on a **Nintendo Switch 1 (OG)**.
+Linux terminal prototypes for using a **DualShock 4 (PS4) controller** on other consoles.
 
-> Status: early terminal prototype (Stage 1/2). No GUI, no remapping yet. Default mapping only.
+## Versions
+
+| Version | Script | Target |
+|---|---|---|
+| DS4 -> Switch Pro (Bluetooth) | `src/ds4_to_switch.py` | Nintendo Switch 1 (OG) |
+| DS4 -> DualSense (USB gadget) | `src/ds4_to_ps5.py` | PlayStation 5 / PC |
+
+> Status: early terminal prototypes. No GUI, no remapping yet. Default mapping only.
+
+---
+
+## DS4 -> Switch Pro Controller (Bluetooth)
+
+Bridges a **DualShock 4 (USB)** to a **Nintendo Switch Pro Controller (Bluetooth)** so it can be used on a **Nintendo Switch 1 (OG)**.
 
 ## What it does
 
@@ -61,3 +74,56 @@ sudo python3 src/ds4_to_switch.py --ds4 /dev/hidrawX
 - Confirm stable handshake/pairing on real hardware (Stage 1 gate)
 - Rumble + IMU support
 - Remapping / GUI (Tauri + SVG) per project plan
+
+---
+
+## DS4 -> DualSense / PS5 (Bluetooth, laptop)
+
+Bridges a **DualShock 4 (USB, plugged into your Linux laptop)** to a **DualSense (PS5) controller over Bluetooth**. The laptop advertises itself as a Sony "Wireless Controller" (DualSense), the PS5 pairs to it like a normal controller, then DS4 inputs are forwarded.
+
+### Requirements
+
+- Linux laptop with BlueZ (`bluetoothd`) and a Bluetooth adapter that supports **BR/EDR (Bluetooth Classic)**
+- Python 3 (stdlib only; uses system BlueZ/D-Bus)
+- Root (for L2CAP PSM 17/19)
+- A DualShock 4 connected via USB to the laptop
+- **For PS5 game compatibility:** a real DualSense controller connected via USB as an auth donor (`--donor`). PS5 requires a proprietary auth handshake (feature reports 0xF1/0xF2/0xF3); the script proxies these to the donor DualSense.
+
+### Run
+
+```bash
+sudo python3 src/ds4_to_ps5.py --donor /dev/hidrawX
+```
+
+Options:
+
+```bash
+sudo python3 src/ds4_to_ps5.py --ds4 /dev/hidraw2 --donor /dev/hidraw3
+sudo python3 src/ds4_to_ps5.py --reconnect-mac AA:BB:CC:DD:EE:FF   # reconnect to a known PS5/host
+```
+
+### How to use
+
+1. Plug the **real DualSense** into the laptop via USB (donor, for PS5 auth).
+2. Plug the **DualShock 4** into the laptop via USB.
+3. Run the script (see above).
+4. On PS5: **Settings -> Accessories -> General -> Bluetooth Accessories**.
+5. Select **"Wireless Controller"** when it appears. The script keeps advertising and will continue/reconnect when the PS5 connects.
+6. Play — DS4 buttons/sticks/triggers are forwarded as DualSense.
+
+### Default mapping (DS4 -> DualSense)
+
+- Sticks / triggers -> same sticks / triggers (1:1)
+- Cross / Circle / Square / Triangle -> Cross / Circle / Square / Triangle
+- L1/R1/L2/R2/L3/R3 -> L1/R1/L2/R2/L3/R3
+- Share -> Create, Options -> Options
+- PS -> PS, Touchpad button -> Touchpad button
+- D-pad -> D-pad
+
+### Notes / limitations
+
+- **PS5 auth is proprietary.** Without `--donor` (a real DualSense), the PS5 will likely see/pair but refuse full game input. With `--donor`, the script proxies auth/feature reports to the real DualSense (best-effort passthrough).
+- **Rumble:** best-effort forwarding from PS5 output reports to DS4 rumble motors (pragmatic; may vary by game/report mode). Adaptive triggers/IMU/touch passthrough are not implemented.
+- **Bluetooth Classic required.** BLE-only adapters won't work.
+- This is a prototype. If pairing is flaky, remove old pairings, restart bluetooth, and retry.
+- The old USB-gadget experiment is kept as `src/ds4_to_ps5_usb_gadget.py` (only for OTG/UDC hardware).
