@@ -258,7 +258,7 @@ SDP_XML = f'''<?xml version="1.0" encoding="UTF-8" ?>
     <uint8 value="0x08"/>
   </attribute>
   <attribute id="0x0203">
-    <uint8 value="0x21"/>
+    <uint8 value="0x00"/>
   </attribute>
   <attribute id="0x0204">
     <boolean value="true"/>
@@ -282,12 +282,6 @@ SDP_XML = f'''<?xml version="1.0" encoding="UTF-8" ?>
       </sequence>
     </sequence>
   </attribute>
-  <attribute id="0x0209">
-    <boolean value="true"/>
-  </attribute>
-  <attribute id="0x020a">
-    <boolean value="true"/>
-  </attribute>
   <attribute id="0x020b">
     <uint16 value="0x0100"/>
   </attribute>
@@ -298,7 +292,13 @@ SDP_XML = f'''<?xml version="1.0" encoding="UTF-8" ?>
     <boolean value="false"/>
   </attribute>
   <attribute id="0x020e">
-    <boolean value="false"/>
+    <boolean value="true"/>
+  </attribute>
+  <attribute id="0x020f">
+    <uint16 value="0x0640"/>
+  </attribute>
+  <attribute id="0x0210">
+    <uint16 value="0x0320"/>
   </attribute>
 </record>
 '''
@@ -751,7 +751,7 @@ def init_spi_rom() -> None:
     center = pack_stick(0x800, 0x800)
     below = pack_stick(0x700, 0x700)
     SPI_ROM[0x603D:0x6046] = above + center + below
-    SPI_ROM[0x6046:0x604F] = center + below + above
+    SPI_ROM[0x6046:0x604F] = above + center + below
 
     # Pro Controller colors: 0x6050..0x605B
     SPI_ROM[0x6050:0x6053] = bytes([0x32, 0x32, 0x32])  # body
@@ -803,6 +803,7 @@ class SwitchProEmulator:
         self.spi_flash = SPI_ROM
         self._last_simple_send = 0.0
         self._last_full_tx = 0.0
+        self._subcmd_quiet_until = 0.0
 
     def close_connections(self, reason: str = "") -> None:
         was_connected = self.ctrl is not None or self.it is not None
@@ -852,7 +853,7 @@ class SwitchProEmulator:
 
     def next_timer(self) -> int:
         t = self.timer
-        self.timer = (self.timer + 3) & 0xFF
+        self.timer = (self.timer + 1) & 0xFF
         return t
 
     def _snapshot_state(self) -> ControllerState:
@@ -870,13 +871,16 @@ class SwitchProEmulator:
     def make_input_report(self, subcmd_reply: Optional[bytes] = None) -> bytes:
         st = self._snapshot_state()
         timer = self.next_timer()
-        # High nibble: battery (8=full), low nibble: 0x00 (Pro Controller over BT)
-        batt_con = (st.battery & 0x0F) << 4
+        # Byte 3: high nibble = battery level, low nibble = 0x0E.
+        # 0x8E is what a real Pro Controller reports (battery full + connected).
+        batt_con = ((st.battery & 0x0F) << 4) | 0x0E
 
         ls = pack_stick(st.lx, st.ly)
         rs = pack_stick(st.rx, st.ry)
 
-        buf = bytearray(50)  # 1 byte 0xA1 + 49 bytes HID report
+        # 0x21 subcommand replies are 51 bytes (0xA1 + 50); 0x30 is 50 (0xA1 + 49).
+        size = 51 if subcmd_reply is not None else 50
+        buf = bytearray(size)
         buf[0] = 0xA1
         buf[1] = SUBCMD_REPLY if subcmd_reply is not None else INPUT_FULL
         buf[2] = timer
@@ -886,10 +890,11 @@ class SwitchProEmulator:
         buf[6] = st.buttons_l
         buf[7:10] = ls
         buf[10:13] = rs
-        buf[13] = 0x00  # vibrator input report
+        buf[13] = 0x80  # vibrator input report (0x80 like a real Pro Controller)
 
         if subcmd_reply is not None:
-            buf[14:14 + len(subcmd_reply)] = subcmd_reply[:36]
+            # ACK at 14, subcommand id at 15, reply data from 16 (max 35 bytes).
+            buf[14:14 + len(subcmd_reply)] = subcmd_reply[:37]
             return bytes(buf)
 
         # 3 IMU frames (12 bytes each: accX, accY, accZ, gyroX, gyroY, gyroZ)
@@ -904,24 +909,26 @@ class SwitchProEmulator:
 
     def make_simple_input_report(self) -> bytes:
         st = self._snapshot_state()
-        # 0x3F report: 0xA1 + 0x3F + 11 bytes = 13 bytes total
-        b0 = 0
-        if st.buttons_r & SW_B: b0 |= 0x01
-        if st.buttons_r & SW_A: b0 |= 0x02
-        if st.buttons_r & SW_Y: b0 |= 0x04
-        if st.buttons_r & SW_X: b0 |= 0x08
-        if st.buttons_l & SW_L: b0 |= 0x10
-        if st.buttons_r & SW_R: b0 |= 0x20
-        if st.buttons_l & SW_ZL: b0 |= 0x40
-        if st.buttons_r & SW_ZR: b0 |= 0x80
-
+        # 0x3F "simple" report per dekuNukem:
+        #   0xA1, 0x3F, byte1(dpad/SL/SR), byte2(minus/plus/sticks/home/cap/L/R/ZL/ZR),
+        #   hat, left stick (2x u16le), right stick (2x u16le) = 13 bytes total.
         b1 = 0
-        if st.buttons_shared & SW_MINUS: b1 |= 0x01
-        if st.buttons_shared & SW_PLUS: b1 |= 0x02
-        if st.buttons_shared & SW_LSTICK: b1 |= 0x04
-        if st.buttons_shared & SW_RSTICK: b1 |= 0x08
-        if st.buttons_shared & SW_HOME: b1 |= 0x10
-        if st.buttons_shared & SW_CAPTURE: b1 |= 0x20
+        if st.buttons_l & SW_DOWN:  b1 |= 0x01
+        if st.buttons_l & SW_RIGHT: b1 |= 0x02
+        if st.buttons_l & SW_LEFT:  b1 |= 0x04
+        if st.buttons_l & SW_UP:    b1 |= 0x08
+        if st.buttons_l & SW_SR_L:  b1 |= 0x10
+        if st.buttons_l & SW_SL_L:  b1 |= 0x20
+
+        b2 = 0
+        if st.buttons_shared & SW_MINUS:  b2 |= 0x01
+        if st.buttons_shared & SW_PLUS:   b2 |= 0x02
+        if st.buttons_shared & SW_LSTICK: b2 |= 0x04
+        if st.buttons_shared & SW_RSTICK: b2 |= 0x08
+        if st.buttons_shared & SW_HOME:   b2 |= 0x10
+        if st.buttons_shared & SW_CAPTURE:b2 |= 0x20
+        if (st.buttons_l & SW_L) or (st.buttons_r & SW_R):     b2 |= 0x40
+        if (st.buttons_l & SW_ZL) or (st.buttons_r & SW_ZR):   b2 |= 0x80
 
         lx16 = clamp(st.lx << 4, 0, 0xFFFF)
         ly16 = clamp((0xFFF - st.ly) << 4, 0, 0xFFFF)
@@ -931,7 +938,7 @@ class SwitchProEmulator:
         return struct.pack(
             '<BBBBBHHHH',
             0xA1, INPUT_SIMPLE,
-            b0, b1, st.hat,
+            b1, b2, st.hat,
             lx16, ly16, rx16, ry16,
         )
 
@@ -961,7 +968,7 @@ class SwitchProEmulator:
             info[3] = 0x02  # unknown
             info[4:10] = mac
             info[10] = 0x01
-            info[11] = 0x02  # colors stored in SPI
+            info[11] = 0x01  # colors stored in SPI
             payload = bytes(info)
             log("Subcmd: device info")
 
@@ -971,8 +978,10 @@ class SwitchProEmulator:
             log(f"Subcmd: set input report mode -> 0x{mode:02X}")
 
         elif subcmd_id == 0x04:  # Trigger buttons elapsed time
+            # joycontrol's proven pairing hack: report 3000 ms so the Switch
+            # assigns (and keeps) a player number instead of dropping the link.
             ack = 0x83
-            payload = bytes(14)
+            payload = struct.pack('<7H', 300, 300, 0, 0, 0, 0, 0)
 
         elif subcmd_id == 0x06:  # Set HCI state
             arg = data[0] if data else 0
@@ -1008,7 +1017,8 @@ class SwitchProEmulator:
 
         elif subcmd_id == 0x21:  # Set MCU config
             ack = 0xA0
-            payload = bytes([0x01, 0x00, 0xFF, 0x00, 0x03, 0x00, 0x05, 0x01] + [0x00] * 26)
+            payload = bytes([1, 0, 255, 0, 8, 0, 27, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200])
             log("Subcmd: set MCU config")
 
         elif subcmd_id == 0x22:  # Set MCU state
@@ -1073,7 +1083,11 @@ class SwitchProEmulator:
             reply = self.handle_subcommand(subcmd_id, subcmd_data)
             # Send 0x21 subcommand reply immediately (takes this tick's slot)
             pkt = self.make_input_report(subcmd_reply=reply)
-            self._last_full_tx = time.monotonic()
+            now = time.monotonic()
+            self._last_full_tx = now
+            # Stay quiet for 0.3s after a subcommand reply (joycontrol does this
+            # to avoid flooding the Switch during pairing/handshake).
+            self._subcmd_quiet_until = now + 0.3
             self.send_report(pkt)
             self.packet_count += 1
 
@@ -1147,19 +1161,18 @@ class SwitchProEmulator:
     def tick(self) -> None:
         if not self.connected():
             return
+        now = time.monotonic()
+        # Do not interleave 0x30 reports with a subcommand exchange.
+        if now < self._subcmd_quiet_until:
+            return
         if self.input_report_mode == INPUT_SIMPLE:
-            # Don't flood 0x3F at 60Hz during initial handshake; send a gentle keepalive every 0.5s
-            now = time.monotonic()
-            if now - self._last_simple_send < 0.5:
-                return
-            self._last_simple_send = now
-            report = self.make_simple_input_report()
-        else:
-            now = time.monotonic()
-            if now - self._last_full_tx < 0.014:
-                return
-            self._last_full_tx = now
-            report = self.make_input_report()
+            # Before the Switch enables 0x30 there is nothing to stream;
+            # subcommand replies are sent synchronously from handle_hid_output().
+            return
+        if now - self._last_full_tx < 0.014:
+            return
+        self._last_full_tx = now
+        report = self.make_input_report()
         self.send_report(report)
         self.packet_count += 1
 
