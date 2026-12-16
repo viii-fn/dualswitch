@@ -62,6 +62,7 @@ HIDIOCGRAWNAME_256 = 0x81004804
 
 RUNTIME_DIR = "/tmp/dualswitch-ps5"
 ADAPTER_STATE_DIRS = tuple(dict.fromkeys((RUNTIME_DIR, '/tmp/dualswitch', '/tmp/dualswitch-ps5')))
+HOST_MAC_FILE = os.path.join(RUNTIME_DIR, 'last_ps5_mac')
 
 # Switch button masks
 # byte 3 (right)
@@ -145,11 +146,44 @@ def clamp(v: int, lo: int, hi: int) -> int:
     return lo if v < lo else hi if v > hi else v
 
 
+def valid_mac(mac: Optional[str]) -> bool:
+    if not mac:
+        return False
+    parts = mac.strip().split(':')
+    return (
+        len(parts) == 6
+        and all(len(p) == 2 for p in parts)
+        and all(c in '0123456789abcdefABCDEF' for p in parts for c in p)
+    )
+
+
 def mac_str_to_bytes(mac: str) -> bytes:
     parts = mac.strip().split(':')
     if len(parts) != 6:
         return bytes.fromhex('001122334455')
     return bytes(int(p, 16) for p in parts)
+
+
+def load_last_host_mac() -> Optional[str]:
+    try:
+        with open(HOST_MAC_FILE) as f:
+            mac = f.read().strip()
+        if valid_mac(mac):
+            return mac.upper()
+    except OSError:
+        pass
+    return None
+
+
+def save_last_host_mac(mac: Optional[str]) -> None:
+    if not valid_mac(mac):
+        return
+    try:
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        with open(HOST_MAC_FILE, 'w') as f:
+            f.write(mac.strip().upper() + '\n')
+    except OSError:
+        pass
 
 
 def mac_bytes_reversed(mac: str) -> bytes:
@@ -1624,7 +1658,7 @@ class Bridge:
         self.ctrl_server: Optional[socket.socket] = None
         self.it_server: Optional[socket.socket] = None
         self.running = True
-        self.last_host_mac: Optional[str] = reconnect_mac
+        self.last_host_mac: Optional[str] = reconnect_mac or load_last_host_mac()
         self._was_connected = False
         self._reconnect_pending = False
         self._reconnect_at = 0.0
@@ -1642,15 +1676,12 @@ class Bridge:
 
         init_bridge_log()
 
-        # Optional donor (real DualSense) for PS5 auth passthrough
-        if self.donor.device_path is not None:
-            if self.donor.open():
-                log("DualSense donor ready (auth passthrough enabled).")
-            else:
-                warn("DualSense donor not opened; PS5 auth passthrough will NOT work.")
+        # DualSense donor is auto-detected; --donor only pins a specific hidraw path.
+        if self.donor.open():
+            log(f"DualSense donor ready at {self.donor.device_path} (auth passthrough enabled).")
         else:
-            log("No --donor DualSense specified. PS5 auth passthrough is DISABLED.")
-            log("For PS5-game compatibility, connect a real DualSense via USB and run with --donor /dev/hidrawX.")
+            warn("No DualSense donor found. PS5 auth passthrough will NOT work.")
+            warn("Plug an auth-capable DualSense into USB, or pass --donor /dev/hidrawX to pin one.")
 
         self.bluez.start_daemon()
         self.adapter_mac = self.bluez.setup_dbus_and_sdp()
@@ -1665,11 +1696,11 @@ class Bridge:
             self._reconnect_attempts = 0
         log("")
         log("=== READY ===")
-        log("1) Plug your DualShock 4 into this laptop via USB (it will be auto-detected).")
-        log("2) On PS5: Settings -> Accessories -> General -> Bluetooth Accessories.")
-        log("3) Select 'Wireless Controller' when it appears (this laptop is advertising as a DualSense).")
-        log("4) Once the PS5 connects, DS4 inputs are forwarded as a DualSense.")
-        log("NOTE: For full PS5 game compatibility, run with --donor /dev/hidrawX (a real DualSense) so auth (0xF1-F3) can be proxied.")
+        log("1) Plug any auth-capable DualSense into USB; it is auto-detected as the auth donor.")
+        log("2) Plug your DualShock 4 into USB; DS4 input is what the PS5 will receive.")
+        log("3) First pairing: on PS5, Settings -> Accessories -> General -> Bluetooth Accessories, select 'Wireless Controller'.")
+        log("4) Later runs reconnect automatically to the saved PS5 MAC (or pass --reconnect-mac to override).")
+        log("NOTE: PS5 auth (0xF1-F3) is proxied through the donor. Input always comes from the DS4, not the donor.")
         log("Press Ctrl+C to quit.")
         log("")
 
@@ -1729,17 +1760,26 @@ class Bridge:
         self.emu.it = it_s
         self.emu.it_addr = (host_mac, PSM_HID_INTERRUPT)
         self.emu.host_mac = host_mac
+        self.last_host_mac = host_mac
+        save_last_host_mac(host_mac)
         log(f"Reconnected to host {host_mac} (L2CAP).")
 
     def run(self) -> None:
         self.emu = DualSenseEmulator(donor=self.donor)
         last_report = 0.0
         last_ds4_try = 0.0
+        last_donor_try = 0.0
 
         log("Bridge loop running (Bluetooth, DualSense profile).")
 
         while self.running:
             now = time.time()
+
+            # Donor can be plugged in after the bridge is already running.
+            if self.donor.fd is None and now - last_donor_try > 1.0:
+                last_donor_try = now
+                if self.donor.open():
+                    log(f"DualSense donor connected at {self.donor.device_path}.")
 
             # Accept incoming connections (PS5 connecting to us)
             readable = []
@@ -1769,6 +1809,7 @@ class Bridge:
                         self.emu.ctrl_addr = addr
                         self.emu.host_mac = addr[0]
                         self.last_host_mac = addr[0]
+                        save_last_host_mac(addr[0])
                         log(f"PS5/host connected HID Control (PSM 17) from {addr[0]}")
                         self._reconnect_pending = False
                         self._reconnect_attempts = 0
@@ -1780,6 +1821,7 @@ class Bridge:
                         self.emu.it_addr = addr
                         self.emu.host_mac = addr[0]
                         self.last_host_mac = addr[0]
+                        save_last_host_mac(addr[0])
                         log(f"PS5/host connected HID Interrupt (PSM 19) from {addr[0]} - controller is LIVE")
                         self._reconnect_pending = False
                         self._reconnect_attempts = 0
@@ -1876,9 +1918,9 @@ class Bridge:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bridge DualShock 4 (USB) to DualSense (PS5) over Bluetooth")
     parser.add_argument('--ds4', help='DS4 hidraw device (e.g. /dev/hidraw0). Auto-detect if omitted.')
-    parser.add_argument('--donor', help='Real DualSense hidraw for PS5 auth passthrough (required for PS5-game auth).')
+    parser.add_argument('--donor', help='Pin a specific DualSense hidraw for auth; auto-detected if omitted.')
     parser.add_argument('--no-daemon', action='store_true', help='Do not manage bluetoothd (debug only).')
-    parser.add_argument('--reconnect-mac', help='Last PS5/host MAC to reconnect to (optional).')
+    parser.add_argument('--reconnect-mac', help='PS5/host MAC to reconnect to (overrides the saved MAC).')
     parser.add_argument('--restore', action='store_true', help='Repair system Bluetooth (unmask/start) and exit.')
     args = parser.parse_args()
 

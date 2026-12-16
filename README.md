@@ -110,30 +110,33 @@ Bridges a **DualShock 4 (USB, plugged into your Linux laptop)** to a **DualSense
 - Python 3 (stdlib only; uses system BlueZ/D-Bus)
 - Root (for L2CAP PSM 17/19)
 - A DualShock 4 connected via USB to the laptop
-- **For PS5 game compatibility:** a real DualSense controller connected via USB as an auth donor (`--donor`). PS5 requires a proprietary auth handshake (feature reports 0xF1/0xF2/0xF3); the script proxies these to the donor DualSense.
+- **For PS5 game compatibility:** an auth-capable DualSense connected via USB as an auth donor. It is **auto-detected**; `--donor` only pins a specific hidraw path. PS5 requires a proprietary auth handshake (feature reports 0xF1/0xF2/0xF3); the script proxies these to the donor DualSense.
 
 ### Run
 
 ```bash
-sudo python3 src/ds4_to_ps5.py --donor /dev/hidrawX
+sudo python3 src/ds4_to_ps5.py
 ```
+
+The DualSense donor is auto-detected, and the PS5 MAC is remembered after the first pairing.
 
 Options:
 
 ```bash
-sudo python3 src/ds4_to_ps5.py --ds4 /dev/hidraw2 --donor /dev/hidraw3
-sudo python3 src/ds4_to_ps5.py --reconnect-mac AA:BB:CC:DD:EE:FF   # reconnect to a known PS5/host
+sudo python3 src/ds4_to_ps5.py --ds4 /dev/hidraw2
+sudo python3 src/ds4_to_ps5.py --donor /dev/hidraw3                 # pin a specific donor
+sudo python3 src/ds4_to_ps5.py --reconnect-mac AA:BB:CC:DD:EE:FF   # override the saved PS5/host
 sudo python3 src/ds4_to_ps5.py --restore                           # repair Bluetooth state and exit
 ```
 
 ### How to use
 
-1. Plug the **real DualSense** into the laptop via USB (donor, for PS5 auth).
+1. Plug an **auth-capable DualSense** into the laptop via USB. It is auto-detected as the donor and may also be plugged in after the script is running.
 2. Plug the **DualShock 4** into the laptop via USB.
 3. Run the script (see above).
-4. On PS5: **Settings -> Accessories -> General -> Bluetooth Accessories**.
-5. Select **"Wireless Controller"** when it appears. The script keeps advertising and will continue/reconnect when the PS5 connects.
-6. Play — DS4 buttons/sticks/triggers are forwarded as DualSense.
+4. **First time only:** on PS5, go to **Settings -> Accessories -> General -> Bluetooth Accessories** and select **"Wireless Controller"**.
+5. Later runs reconnect automatically to the saved PS5 MAC.
+6. Play — DS4 buttons/sticks/triggers are forwarded as DualSense. The donor only answers auth reports, so its stick drift does not affect gameplay.
 
 ### Default mapping (DS4 -> DualSense)
 
@@ -146,7 +149,8 @@ sudo python3 src/ds4_to_ps5.py --restore                           # repair Blue
 
 ### Notes / limitations
 
-- **PS5 auth is proprietary.** Without `--donor` (a real DualSense), the PS5 will likely see/pair but refuse full game input. With `--donor`, the script proxies auth/feature reports to the real DualSense (best-effort passthrough).
+- **PS5 auth is proprietary.** Without an auth-capable donor, the PS5 will likely pair but refuse full game input. With a donor, the script proxies auth/feature reports through it. Input always comes from the DS4, not the donor.
+- The bridge does **not** reuse the DualSense’s existing Bluetooth bond; the laptop pairs/reconnects as its own DualSense profile. The saved PS5 MAC only makes later reconnects automatic.
 - **Rumble:** best-effort forwarding from PS5 output reports to DS4 rumble motors (pragmatic; may vary by game/report mode). Adaptive triggers/IMU/touch passthrough are not implemented.
 - **Bluetooth Classic required.** BLE-only adapters won't work.
 - This is a prototype. If pairing is flaky, remove old pairings, restart bluetooth, and retry.
