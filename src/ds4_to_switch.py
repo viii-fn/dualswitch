@@ -21,6 +21,7 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import atexit
 import errno
 import fcntl
 import glob
@@ -336,6 +337,95 @@ class BlueZManager:
         self.agent_path = '/dualswitch/agent'
         self.profile_registered = False
         self.agent_registered = False
+        self._cleaned = False
+        self.saved_adapter_state: dict[str, str] = {}
+
+    def _capture_adapter_state(self) -> None:
+        """Remember the system adapter state before the script hides/changes it."""
+        state: dict[str, str] = {}
+        try:
+            r = run(['busctl', '--system', 'get-property', 'org.bluez', '/org/bluez/hci0',
+                     'org.bluez.Adapter1', 'Alias'])
+            if r.returncode == 0:
+                parts = r.stdout.strip().split(None, 1)
+                if len(parts) == 2:
+                    state['Alias'] = parts[1].strip('"')
+            for prop in ('Name', 'Powered', 'Discoverable', 'Pairable',
+                         'DiscoverableTimeout', 'PairableTimeout'):
+                r = run(['busctl', '--system', 'get-property', 'org.bluez', '/org/bluez/hci0',
+                         'org.bluez.Adapter1', prop])
+                if r.returncode == 0:
+                    parts = r.stdout.strip().split(None, 1)
+                    if len(parts) == 2:
+                        state[prop] = parts[1].strip('"')
+        except Exception:
+            pass
+        try:
+            r = run(['hciconfig', 'hci0'])
+            for line in r.stdout.splitlines():
+                s = line.strip()
+                if s.startswith('Class:'):
+                    state['HciClass'] = s.split(':', 1)[1].strip()
+                    break
+        except Exception:
+            pass
+        self.saved_adapter_state = state
+        try:
+            os.makedirs(RUNTIME_DIR, exist_ok=True)
+            with open(os.path.join(RUNTIME_DIR, 'adapter_state'), 'w') as f:
+                for k, v in state.items():
+                    f.write(f'{k}={v}\n')
+        except Exception:
+            pass
+
+    @staticmethod
+    def _load_saved_adapter_state() -> dict[str, str]:
+        state: dict[str, str] = {}
+        try:
+            with open(os.path.join(RUNTIME_DIR, 'adapter_state')) as f:
+                for line in f:
+                    if '=' in line:
+                        k, v = line.rstrip('\n').split('=', 1)
+                        state[k] = v
+        except Exception:
+            pass
+        return state
+
+    @staticmethod
+    def _restore_adapter_state(state: dict[str, str]) -> None:
+        if not state:
+            return
+        log("Restoring Bluetooth adapter alias/class/name...")
+        props = [
+            ('Alias', 's'), ('Name', 's'), ('Powered', 'b'),
+            ('Discoverable', 'b'), ('Pairable', 'b'),
+            ('DiscoverableTimeout', 'u'), ('PairableTimeout', 'u'),
+        ]
+        for prop, sig in props:
+            val = state.get(prop)
+            if val is None:
+                continue
+            try:
+                run(['busctl', '--system', 'set-property', 'org.bluez', '/org/bluez/hci0',
+                     'org.bluez.Adapter1', prop, sig, val])
+            except Exception:
+                pass
+        hci_class = state.get('HciClass')
+        if hci_class:
+            try:
+                run(['hciconfig', 'hci0', 'class', hci_class])
+            except Exception:
+                pass
+        name = state.get('Name') or state.get('Alias')
+        if name:
+            try:
+                run(['btmgmt', 'name', name])
+            except Exception:
+                pass
+        try:
+            os.remove(os.path.join(RUNTIME_DIR, 'adapter_state'))
+        except OSError:
+            pass
 
     def _wait_no_bluetoothd(self, timeout: float = 5.0) -> None:
         deadline = time.time() + timeout
@@ -348,6 +438,9 @@ class BlueZManager:
     def start_daemon(self) -> None:
         if not self.manage_daemon:
             return
+
+        atexit.register(BlueZManager.repair_system_bluetooth)
+        self._capture_adapter_state()
 
         r_act = run(['systemctl', 'is-active', 'bluetooth'])
         r_en = run(['systemctl', 'is-enabled', 'bluetooth'])
@@ -611,63 +704,119 @@ class BlueZManager:
             pass
 
     def stop(self) -> None:
-        if self.bus:
-            try:
-                import dbus
-                if self.profile_registered:
-                    prof_mgr = dbus.Interface(
-                        self.bus.get_object('org.bluez', '/org/bluez'),
-                        'org.bluez.ProfileManager1',
-                    )
-                    prof_mgr.UnregisterProfile(self.profile_path)
-            except Exception:
-                pass
-            try:
-                import dbus
-                if self.agent_registered:
-                    agent_mgr = dbus.Interface(
-                        self.bus.get_object('org.bluez', '/org/bluez'),
-                        'org.bluez.AgentManager1',
-                    )
-                    agent_mgr.UnregisterAgent(self.agent_path)
-            except Exception:
-                pass
-
-        if self.mainloop:
-            try:
-                self.mainloop.quit()
-            except Exception:
-                pass
-
-        if self.proc:
-            log("Stopping isolated bluetoothd...")
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3.0)
-            except Exception:
+        if getattr(self, '_cleaned', False):
+            return
+        self._cleaned = True
+        try:
+            if self.bus:
                 try:
-                    self.proc.kill()
-                    self.proc.wait(timeout=2.0)
+                    import dbus
+                    if self.profile_registered:
+                        prof_mgr = dbus.Interface(
+                            self.bus.get_object('org.bluez', '/org/bluez'),
+                            'org.bluez.ProfileManager1',
+                        )
+                        prof_mgr.UnregisterProfile(self.profile_path)
                 except Exception:
                     pass
-            self.proc = None
+                try:
+                    import dbus
+                    if self.agent_registered:
+                        agent_mgr = dbus.Interface(
+                            self.bus.get_object('org.bluez', '/org/bluez'),
+                            'org.bluez.AgentManager1',
+                        )
+                        agent_mgr.UnregisterAgent(self.agent_path)
+                except Exception:
+                    pass
 
-        if self.log_file:
+            if self.mainloop:
+                try:
+                    self.mainloop.quit()
+                except Exception:
+                    pass
+
+            if self.proc:
+                log("Stopping isolated bluetoothd...")
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                        self.proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                self.proc = None
+
+            if self.log_file:
+                try:
+                    self.log_file.close()
+                except Exception:
+                    pass
+                self.log_file = None
+        finally:
+            if self.manage_daemon:
+                self._restore_system_bluetooth()
+
+    def _restore_system_bluetooth(self) -> None:
+        log("Restoring system bluetooth.service...")
+        state = self.saved_adapter_state or BlueZManager._load_saved_adapter_state()
+        # Unmask/start unconditionally (best-effort): leaving bluetooth masked is worse.
+        run(['systemctl', 'unmask', 'bluetooth'])
+        # Stop any lingering isolated bluetoothd so the system daemon can bind HCI.
+        try:
+            r = run(['pgrep', '-a', 'bluetoothd'])
+            if '-noplugin=' in (r.stdout or '') or RUNTIME_DIR in (r.stdout or ''):
+                run(['pkill', '-x', 'bluetoothd'])
+                self._wait_no_bluetoothd(2.0)
+        except Exception:
+            pass
+        run(['systemctl', 'start', 'bluetooth'])
+        try:
+            r = run(['systemctl', 'is-active', 'bluetooth'])
+            if r.stdout.strip() != 'active':
+                run(['systemctl', 'restart', 'bluetooth'])
+        except Exception:
+            pass
+        BlueZManager._restore_adapter_state(state)
+        for fname in ('service_managed', 'main.conf'):
             try:
-                self.log_file.close()
-            except Exception:
+                os.remove(os.path.join(RUNTIME_DIR, fname))
+            except OSError:
                 pass
-            self.log_file = None
 
-        if self.manage_daemon:
-            log("Restoring system bluetooth.service...")
-            if not self.was_service_masked:
-                run(['systemctl', 'unmask', 'bluetooth'])
-            if self.was_service_active:
-                run(['systemctl', 'start', 'bluetooth'])
+    @staticmethod
+    def repair_system_bluetooth() -> None:
+        """Best-effort restore system bluetooth (for --restore / atexit)."""
+        state = BlueZManager._load_saved_adapter_state()
+        try:
+            run(['systemctl', 'unmask', 'bluetooth'])
+        except Exception:
+            pass
+        try:
+            r = run(['pgrep', '-a', 'bluetoothd'])
+            out = (r.stdout or '')
+            if '-noplugin=' in out or RUNTIME_DIR in out or '/tmp/dualswitch-ps5' in out:
+                run(['pkill', '-x', 'bluetoothd'])
+                time.sleep(0.5)
+        except Exception:
+            pass
+        try:
+            run(['systemctl', 'start', 'bluetooth'])
+        except Exception:
+            pass
+        try:
+            r = run(['systemctl', 'is-active', 'bluetooth'])
+            if r.stdout.strip() != 'active':
+                run(['systemctl', 'restart', 'bluetooth'])
+        except Exception:
+            pass
+        BlueZManager._restore_adapter_state(state)
+        for d in (RUNTIME_DIR, '/tmp/dualswitch-ps5'):
             for fname in ('service_managed', 'main.conf'):
                 try:
-                    os.remove(os.path.join(RUNTIME_DIR, fname))
+                    os.remove(os.path.join(d, fname))
                 except OSError:
                     pass
 
@@ -1731,7 +1880,16 @@ def main() -> None:
     parser.add_argument('--reconnect', help='Switch BD_ADDR to reconnect to directly (e.g. 04:03:D6:A0:6F:B9)', default=None)
     parser.add_argument('--no-manage-bluetoothd', action='store_true',
                         help='Do not stop/restart bluetooth.service; use already-running bluetoothd')
+    parser.add_argument('--restore', action='store_true',
+                        help='Repair system Bluetooth (unmask/start) and exit.')
     args = parser.parse_args()
+
+    if args.restore:
+        init_bridge_log()
+        log("Repairing system Bluetooth service...")
+        BlueZManager.repair_system_bluetooth()
+        log("Bluetooth repair attempted. Check: systemctl is-active bluetooth")
+        return
 
     bridge = Bridge(
         ds4_path=args.ds4,
