@@ -56,6 +56,7 @@ HIDIOCGRAWINFO = 0x80084803
 HIDIOCGRAWNAME_256 = 0x81004804
 
 RUNTIME_DIR = "/tmp/dualswitch"
+ADAPTER_STATE_DIRS = tuple(dict.fromkeys((RUNTIME_DIR, '/tmp/dualswitch', '/tmp/dualswitch-ps5')))
 
 # Switch button masks
 # byte 3 (right)
@@ -380,9 +381,23 @@ class BlueZManager:
 
     @staticmethod
     def _load_saved_adapter_state() -> dict[str, str]:
+        # Either bridge may have saved state; use the newest snapshot.
+        best_path = None
+        best_mtime = -1.0
+        for d in ADAPTER_STATE_DIRS:
+            path = os.path.join(d, 'adapter_state')
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mtime > best_mtime:
+                best_mtime = mtime
+                best_path = path
+        if not best_path:
+            return {}
         state: dict[str, str] = {}
         try:
-            with open(os.path.join(RUNTIME_DIR, 'adapter_state')) as f:
+            with open(best_path) as f:
                 for line in f:
                     if '=' in line:
                         k, v = line.rstrip('\n').split('=', 1)
@@ -394,6 +409,11 @@ class BlueZManager:
     @staticmethod
     def _restore_adapter_state(state: dict[str, str]) -> None:
         if not state:
+            for d in ADAPTER_STATE_DIRS:
+                try:
+                    os.remove(os.path.join(d, 'adapter_state'))
+                except OSError:
+                    pass
             return
         log("Restoring Bluetooth adapter alias/class/name...")
         props = [
@@ -422,10 +442,11 @@ class BlueZManager:
                 run(['btmgmt', 'name', name])
             except Exception:
                 pass
-        try:
-            os.remove(os.path.join(RUNTIME_DIR, 'adapter_state'))
-        except OSError:
-            pass
+        for d in ADAPTER_STATE_DIRS:
+            try:
+                os.remove(os.path.join(d, 'adapter_state'))
+            except OSError:
+                pass
 
     def _wait_no_bluetoothd(self, timeout: float = 5.0) -> None:
         deadline = time.time() + timeout
@@ -540,6 +561,11 @@ class BlueZManager:
 
         DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SystemBus()
+
+        # Capture before any adapter properties are changed, even with --no-daemon.
+        if not self.saved_adapter_state:
+            atexit.register(BlueZManager.repair_system_bluetooth)
+            self._capture_adapter_state()
 
         class AutoAcceptAgent(dbus.service.Object):
             @dbus.service.method('org.bluez.Agent1', in_signature='', out_signature='')
