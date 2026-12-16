@@ -468,6 +468,7 @@ class BlueZManager:
         self.agent_path = '/dualswitch/agent'
         self.profile_registered = False
         self.agent_registered = False
+        self.saved_adapter_state: dict[str, str] = {}
 
     def _capture_adapter_state(self) -> None:
         """Remember the system adapter state before the script hides/changes it."""
@@ -890,7 +891,10 @@ class BlueZManager:
 
     def _restore_system_bluetooth(self) -> None:
         log("Restoring system bluetooth.service...")
+        state = self.saved_adapter_state or BlueZManager._load_saved_adapter_state()
+        # Unmask/start unconditionally (best-effort): leaving bluetooth masked is worse.
         run(['systemctl', 'unmask', 'bluetooth'])
+        # Stop any lingering isolated bluetoothd so the system daemon can bind HCI.
         try:
             r = run(['pgrep', '-a', 'bluetoothd'])
             if '-noplugin=' in (r.stdout or '') or RUNTIME_DIR in (r.stdout or ''):
@@ -905,6 +909,7 @@ class BlueZManager:
                 run(['systemctl', 'restart', 'bluetooth'])
         except Exception:
             pass
+        BlueZManager._restore_adapter_state(state)
         for fname in ('service_managed', 'main.conf'):
             try:
                 os.remove(os.path.join(RUNTIME_DIR, fname))
@@ -914,6 +919,7 @@ class BlueZManager:
     @staticmethod
     def repair_system_bluetooth() -> None:
         """Best-effort restore system bluetooth (for --restore / atexit)."""
+        state = BlueZManager._load_saved_adapter_state()
         try:
             run(['systemctl', 'unmask', 'bluetooth'])
         except Exception:
@@ -936,6 +942,7 @@ class BlueZManager:
                 run(['systemctl', 'restart', 'bluetooth'])
         except Exception:
             pass
+        BlueZManager._restore_adapter_state(state)
         for d in (RUNTIME_DIR, '/tmp/dualswitch-ps5'):
             for fname in ('service_managed', 'main.conf'):
                 try:
